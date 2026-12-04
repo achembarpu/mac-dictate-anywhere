@@ -2272,10 +2272,10 @@ actor AsrManagerCoordinator {
     }
 
     #if DEBUG
-    private(set) var completedWindowReuseStatisticsForTesting: (hits: Int, misses: Int, entries: Int, pcmBytes: Int)?
+    private(set) var completedWindowReuseStatisticsForTesting: BatchWindowReuseContext.Statistics?
 
-    func exactWindowReuseStatisticsForTesting() async -> (hits: Int, misses: Int, entries: Int, pcmBytes: Int) {
-        await manager?.batchWindowReuseExperimentStatistics() ?? (0, 0, 0, 0)
+    func exactWindowReuseStatisticsForTesting() async -> BatchWindowReuseContext.Statistics? {
+        await batchSession?.windowReuse?.statistics()
     }
     #endif
 
@@ -2297,10 +2297,11 @@ actor AsrManagerCoordinator {
     ) async throws -> ASRResult {
         guard let batchSession else { throw TranscriptionError.engineNotReady }
         self.batchSession = nil
+        let reuse = await batchSession.windowReuse
         do {
-            let result = try await transcribeWithCustomVocabulary(samples, terms: terms, language: language)
+            let result = try await transcribeWithCustomVocabulary(samples, terms: terms, language: language, reuse: reuse)
             #if DEBUG
-            completedWindowReuseStatisticsForTesting = await exactWindowReuseStatisticsForTesting()
+            completedWindowReuseStatisticsForTesting = await reuse?.statistics()
             #endif
             await batchSession.cancel()
             return result
@@ -2316,12 +2317,14 @@ actor AsrManagerCoordinator {
         await session?.cancel()
     }
 
-    private func transcribe(_ samples: [Float], language: Language?) async throws -> ASRResult {
+    private func transcribe(
+        _ samples: [Float], language: Language?, reuse: BatchWindowReuseContext?
+    ) async throws -> ASRResult {
         let trace = PerfTrace.begin("stt.transcribe", counts: ["input_samples": samples.count])
         defer { trace.end() }
         guard let manager else { throw TranscriptionError.engineNotReady }
         var decoderState = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-        return try await manager.transcribe(samples, decoderState: &decoderState, language: language)
+        return try await manager.transcribe(samples, decoderState: &decoderState, language: language, reuse: reuse)
     }
 
     func transcribeRecording(at url: URL, language: Language?) async throws -> String {
@@ -2332,12 +2335,14 @@ actor AsrManagerCoordinator {
         return result.text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func transcribeWithCustomVocabulary(_ samples: [Float], terms: [String], language: Language?) async throws -> ASRResult {
+    func transcribeWithCustomVocabulary(
+        _ samples: [Float], terms: [String], language: Language?, reuse: BatchWindowReuseContext? = nil
+    ) async throws -> ASRResult {
         let trace = PerfTrace.begin("stt.vocabularyBoost", counts: ["input_samples": samples.count, "vocabulary_terms": terms.count])
         defer { trace.end() }
         // Decode once with the same model-aware batch path used for recovery.
         // Reconstructing a second live-overlap stream loses clear v2 seam words.
-        let original = try await transcribe(samples, language: language)
+        let original = try await transcribe(samples, language: language, reuse: reuse)
         let terms = Array(Set(terms.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })).sorted()
         guard !terms.isEmpty else { return original }
         do {

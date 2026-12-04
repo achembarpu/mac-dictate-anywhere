@@ -19,7 +19,7 @@ actor BatchTranscriptionSession {
     private let language: Language?
     private let vad: VadManager?
     private let previewsEnabled: Bool
-    private var exactWindowReuseActive: Bool
+    private(set) var windowReuse: BatchWindowReuseContext?
     private var updateTask: Task<Void, Never>?
     private var samples = AudioSampleBuffer()
     private var startSample = 0
@@ -33,29 +33,28 @@ actor BatchTranscriptionSession {
     private var speechPresence = BatchSpeechPresence()
 
     private init(backend: Backend, vad: VadManager?, language: Language? = nil,
-                 previewsEnabled: Bool, provisionalTDTWindowSamples: Int? = nil, exactWindowReuseActive: Bool = false) {
+                 previewsEnabled: Bool, provisionalTDTWindowSamples: Int? = nil, windowReuse: BatchWindowReuseContext? = nil) {
         self.backend = backend
         self.vad = vad
         self.language = language
         self.previewsEnabled = previewsEnabled
-        self.exactWindowReuseActive = exactWindowReuseActive
+        self.windowReuse = windowReuse
         self.provisionalTDTWindowSamples = provisionalTDTWindowSamples
     }
 
     static func parakeet(models: AsrModels, previewManager: AsrManager, vad: VadManager?, language: Language?,
                          requiresWholeRecordingFinal: Bool, previewsEnabled: Bool,
                          exactWindowReuseEnabled: Bool = false) async throws -> BatchTranscriptionSession {
-        await previewManager.endBatchWindowReuseExperiment()
         if models.version == .v2 || requiresWholeRecordingFinal {
             let reuse = previewsEnabled && exactWindowReuseEnabled
                 && (models.version == .v2 || models.version == .tdtCtc110m)
-            if reuse { await previewManager.beginBatchWindowReuseExperiment() }
             // The SDK batch path preserves v2 mel context and repairs gaps.
             // Its live overlap path drops clear speech in shifted-seam goldens.
             // Vocabulary uses a whole-recording final too, so its previews do
             // not need a second overlap decoder whose result would be discarded.
             return BatchTranscriptionSession(backend: .parakeetBatch(previewManager), vad: vad, language: language,
-                                             previewsEnabled: previewsEnabled, exactWindowReuseActive: reuse)
+                                             previewsEnabled: previewsEnabled,
+                                             windowReuse: reuse ? BatchWindowReuseContext() : nil)
         }
         // The short provisional window is evaluated only for the v3 and 110M
         // streaming paths. V2, Ultra, and whole-recording vocabulary previews
@@ -94,7 +93,7 @@ actor BatchTranscriptionSession {
     }
 
     func append(_ newSamples: [Float], allowExactWindowReuse: Bool = true) async throws {
-        if !allowExactWindowReuse { await disableExactWindowReuse() }
+        if !allowExactWindowReuse { disableExactWindowReuse() }
         guard !newSamples.isEmpty else { return }
         samples.append(newSamples)
         totalSamples += newSamples.count
@@ -103,10 +102,10 @@ actor BatchTranscriptionSession {
             await overlapping.streamAudio(try Self.pcmBuffer(newSamples))
             retainPreviewWindow()
         case .parakeetBatch:
-            if !allowExactWindowReuse || totalSamples > BatchTranscriptionPolicy.exactReuseMaximumSamples {
-                await disableExactWindowReuse()
+            if totalSamples > BatchTranscriptionPolicy.exactReuseMaximumSamples {
+                disableExactWindowReuse()
             }
-            if !exactWindowReuseActive { retainPreviewWindow() }
+            if windowReuse == nil { retainPreviewWindow() }
         case .senseVoice: break
         }
         if vad != nil {
@@ -183,13 +182,9 @@ actor BatchTranscriptionSession {
         defer { trace.end() }
         lastPreviewTotalSamples = totalSamples
         switch backend {
-        case .parakeet(let manager, _):
+        case .parakeet(let manager, _), .parakeetBatch(let manager):
             var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-            let result = try await manager.transcribe(input, decoderState: &state, language: language)
-            return previewTimeline.recordProvisionalPreview(result, startingAt: inputStartSample)
-        case .parakeetBatch(let manager):
-            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-            let result = try await manager.transcribe(input, decoderState: &state, language: language)
+            let result = try await manager.transcribe(input, decoderState: &state, language: language, reuse: windowReuse)
             return previewTimeline.recordProvisionalPreview(result, startingAt: inputStartSample)
         case .senseVoice(let manager):
             let result = try await manager.transcribe(audio: input)
@@ -218,15 +213,11 @@ actor BatchTranscriptionSession {
         defer { trace.end() }
         switch backend {
         case .parakeetBatch(let manager):
+            defer { disableExactWindowReuse() }
             var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
-            do {
-                let result = try await manager.transcribe(recordedSamples, decoderState: &state, language: language)
-                await disableExactWindowReuse()
-                return result.text
-            } catch {
-                await disableExactWindowReuse()
-                throw error
-            }
+            let result = try await manager.transcribe(recordedSamples, decoderState: &state, language: language,
+                                                      reuse: windowReuse)
+            return result.text
         case .parakeet(_, let overlapping):
             do {
                 let text = try await overlapping.finish()
@@ -249,15 +240,14 @@ actor BatchTranscriptionSession {
 
     /// Also used after vocabulary finalization: the SDK batch pass and fresh
     /// original-PCM vocabulary rescore both finish before retiring the cache.
-    func disableExactWindowReuse() async {
-        guard exactWindowReuseActive else { return }
-        exactWindowReuseActive = false
-        if case .parakeetBatch(let manager) = backend { await manager.endBatchWindowReuseExperiment() }
+    private func disableExactWindowReuse() {
+        guard windowReuse != nil else { return }
+        windowReuse = nil
         retainPreviewWindow()
     }
 
     func cancel() async {
-        await disableExactWindowReuse()
+        disableExactWindowReuse()
         if case .parakeet(_, let overlapping) = backend {
             await overlapping.cancel()
             // The pinned SDK's cancel() requests cancellation but does not

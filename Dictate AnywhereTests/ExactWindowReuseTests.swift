@@ -34,7 +34,8 @@ final class ExactWindowReuseTests: XCTestCase {
                 try await coordinator.appendBatchAudio(Array(samples[offset..<min(offset + 2 * 16_000, samples.count)]))
                 _ = try await coordinator.batchPreview()
             }
-            let warm = await coordinator.exactWindowReuseStatisticsForTesting()
+            let statistics = await coordinator.exactWindowReuseStatisticsForTesting()
+            let warm = try XCTUnwrap(statistics)
             XCTAssertGreaterThan(warm.hits, 0, "Previews must warm identical completed windows")
             let cached = try await coordinator.finishBatchWithCustomVocabulary(samples, terms: terms, language: .english)
             let completed = await coordinator.completedWindowReuseStatisticsForTesting
@@ -44,7 +45,7 @@ final class ExactWindowReuseTests: XCTestCase {
             XCTAssertEqual(cached.confidence, baseline.confidence)
             XCTAssertEqual(cached.duration, baseline.duration)
             let retired = await coordinator.exactWindowReuseStatisticsForTesting()
-            XCTAssertEqual(retired.entries, 0, "Final vocabulary work must release the recording cache")
+            XCTAssertNil(retired, "Final vocabulary work must release the recording cache")
             let words = cached.text.lowercased().split { !$0.isLetter }
             XCTAssertEqual(words.filter { $0 == "weather" }.count, 3, cached.text)
             XCTAssertEqual(words.filter { $0 == "cancellation" }.count, 3, cached.text)
@@ -67,11 +68,11 @@ final class ExactWindowReuseTests: XCTestCase {
             let recording = try await session(previews: reason != "hidden")
             try await recording.append(samples)
             _ = try await recording.preview()
-            let warm = await manager.batchWindowReuseExperimentStatistics()
+            let warm = await recording.windowReuse?.statistics()
             if reason == "hidden" {
-                XCTAssertEqual(warm.entries, 0)
+                XCTAssertNil(warm)
             } else {
-                XCTAssertGreaterThan(warm.entries, 0)
+                XCTAssertGreaterThan(try XCTUnwrap(warm).entries, 0)
                 switch reason {
                 case "duration":
                     for _ in 0..<4 { try await recording.append(samples) }
@@ -79,12 +80,12 @@ final class ExactWindowReuseTests: XCTestCase {
                     try await recording.append([], allowExactWindowReuse: false)
                 default: await recording.cancel()
                 }
-                let retired = await manager.batchWindowReuseExperimentStatistics()
-                XCTAssertEqual(retired.entries, 0, reason)
+                let retired = await recording.windowReuse
+                XCTAssertNil(retired, reason)
                 try await recording.append(Array(samples.prefix(16_000)))
                 _ = try await recording.preview()
-                let resumed = await manager.batchWindowReuseExperimentStatistics()
-                XCTAssertEqual(resumed.entries, 0, "Must not reactivate reuse in the same recording")
+                let resumed = await recording.windowReuse
+                XCTAssertNil(resumed, "Must not reactivate reuse in the same recording")
             }
             await recording.cancel()
         }
